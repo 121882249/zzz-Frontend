@@ -1,16 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-old_image=tokenpro-local/zzz-backend:0.2.25-tp.1
-for container in sub2api pr7stage-app-1; do
-  docker inspect --format '{{.Name}} | {{.Config.Image}} | project={{index .Config.Labels "com.docker.compose.project"}} | service={{index .Config.Labels "com.docker.compose.service"}} | directory={{index .Config.Labels "com.docker.compose.project.working_dir"}} | files={{index .Config.Labels "com.docker.compose.project.config_files"}} | env_file={{index .Config.Labels "com.docker.compose.project.environment_file"}} | {{.State.Health.Status}}' "$container"
-  docker port "$container"
-  docker exec "$container" /app/sub2api -version
-  IFS=, read -ra compose_files <<< "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$container")"
-  for compose_file in "${compose_files[@]}"; do
-    awk -v tag="$old_image" '$1=="image:" && $2==tag {count++} END {printf "Existing literal image assignments in %s: %d\n", FILENAME, count}' "$compose_file"
-  done
+for container in sub2api-postgres pr7stage-postgres-1; do
+  printf 'Database container %s\n' "$container"
+  docker exec -i "$container" sh -ceu '
+    export PGPASSWORD=${POSTGRES_PASSWORD:-}
+    exec psql -X -v ON_ERROR_STOP=1 -P pager=off -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}"
+  ' <<'SQL'
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '8s';
+SET LOCAL TIME ZONE 'Asia/Shanghai';
+
+SELECT id, name, provider, primary_model, extra_models, enabled,
+       interval_seconds, (endpoint ~ '^https?://(tokenpro[.]work|43[.]155[.]168[.]61)([:/]|$)') AS calls_production,
+       last_checked_at
+FROM channel_monitors
+WHERE primary_model ILIKE 'grok%' OR extra_models::text ILIKE '%grok%'
+   OR endpoint ~ '^https?://(tokenpro[.]work|43[.]155[.]168[.]61)([:/]|$)'
+ORDER BY id LIMIT 20;
+
+SELECT monitor_id, model, status, latency_ms, checked_at
+FROM channel_monitor_histories
+WHERE model = 'grok-4.5' AND checked_at > now() - interval '24 hours'
+ORDER BY checked_at DESC LIMIT 12;
+
+SELECT p.id, p.account_id, a.platform, p.model_id, p.cron_expression, p.enabled, p.last_run_at
+FROM scheduled_test_plans AS p JOIN accounts AS a ON p.account_id = a.id
+WHERE a.platform = 'grok' OR p.model_id ILIKE 'grok%'
+ORDER BY p.id LIMIT 16;
+
+SELECT created_at, duration_ms, input_tokens, output_tokens, actual_cost
+FROM usage_logs
+WHERE created_at > now() - interval '24 hours'
+  AND user_id = 1 AND api_key_id = 433 AND model = 'grok-4.5'
+  AND ip_address = '43.155.168.61'
+ORDER BY created_at DESC LIMIT 12;
+
+ROLLBACK;
+SQL
 done
-docker version --format 'server={{.Server.Version}} platform={{.Server.Os}}/{{.Server.Arch}}'
-docker compose version --short
-df -h /home /var/lib/docker
