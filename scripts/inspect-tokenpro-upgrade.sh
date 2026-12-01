@@ -19,7 +19,7 @@ FROM users u LEFT JOIN api_keys k ON k.user_id = u.id AND k.deleted_at IS NULL W
 
 \echo RECENT_FAILURES
 SELECT status_code, error_phase, error_type, account_id, group_id, api_key_id, upstream_status_code,
-       COALESCE(NULLIF(requested_model,''), NULLIF(model,''), request_body->>'model') AS requested,
+       COALESCE(NULLIF(requested_model,''), NULLIF(model,'')) AS requested,
        position('no_available_group' in COALESCE(error_body,''))>0 AS no_available_group,
        count(*) AS count, min(created_at) AS first_seen, max(created_at) AS last_seen
 FROM ops_error_logs
@@ -28,8 +28,6 @@ GROUP BY 1,2,3,4,5,6,7,8,9 ORDER BY count DESC LIMIT 25;
 
 \echo RECENT_503_DETAILS
 SELECT id, request_id, created_at, COALESCE(inbound_endpoint, request_path) AS endpoint, left(user_agent,120) AS client,
-       COALESCE(request_headers->>'X-TokenPro-Group-Id',request_headers->>'x-tokenpro-group-id') AS sent_group,
-       CASE WHEN request_body->>'model' ~ '^[A-Za-z0-9._:-]{1,96}$' THEN request_body->>'model' END AS body_model,
        upstream_status_code, jsonb_array_length(CASE WHEN jsonb_typeof(upstream_errors)='array' THEN upstream_errors ELSE '[]'::jsonb END) AS upstream_attempts
 FROM ops_error_logs WHERE user_id = :uid AND status_code = 503 AND created_at > now() - interval '24 hours'
 ORDER BY created_at DESC LIMIT 8;
@@ -47,6 +45,18 @@ FROM user_allowed_groups a LEFT JOIN groups g ON a.group_id = g.id WHERE a.user_
 SELECT l.created_at, l.api_key_id, l.group_id, g.name AS group_name, l.account_id, l.model, l.requested_model, l.inbound_endpoint
 FROM usage_logs l LEFT JOIN groups g ON g.id = l.group_id
 WHERE l.user_id = :uid ORDER BY l.created_at DESC LIMIT 12;
+
+\echo RECENT_SUCCESS_GROUPS
+SELECT g.id,g.name,g.platform,g.status,g.subscription_type,g.is_exclusive,g.deleted_at,g.model_allowlist,
+       count(a.id) FILTER (WHERE a.deleted_at IS NULL AND a.status='active' AND a.schedulable
+         AND COALESCE(a.rate_limit_reset_at,now())<=now() AND COALESCE(a.overload_until,now())<=now()
+         AND COALESCE(a.temp_unschedulable_until,now())<=now()) AS available_accounts
+FROM groups g LEFT JOIN account_groups ag ON g.id = ag.group_id LEFT JOIN accounts a ON a.id = ag.account_id
+WHERE g.id IN (
+  SELECT l.group_id FROM (SELECT group_id FROM usage_logs WHERE user_id = :uid ORDER BY created_at DESC LIMIT 100) l
+  UNION SELECT group_id FROM user_subscriptions WHERE user_id = :uid
+  UNION SELECT group_id FROM api_keys WHERE user_id = :uid AND deleted_at IS NULL
+) GROUP BY g.id ORDER BY g.id;
 
 \echo RELATED_GATEWAY_LOGS
 WITH recent AS (
