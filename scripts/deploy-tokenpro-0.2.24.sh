@@ -5,11 +5,13 @@ umask 077
 target="${1:?target required}"
 digest="${2:?image digest required}"
 [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-old_image=tokenpro-local/zzz-backend:0.2.26-tp.1
-old_revision=f0d236f34d7250d08ca1108086346c501f6296f8
-new_image=tokenpro-local/zzz-backend:0.2.27-tp.1
-new_revision=46b8f25648552fa3296b54505ade5ba7fd37e809
+old_image=tokenpro-local/zzz-backend:0.2.27-tp.1
+old_revision=46b8f25648552fa3296b54505ade5ba7fd37e809
+new_image=tokenpro-local/zzz-backend:0.2.28-tp.1
+new_revision=e5209730d56f4407c41492d2ab998c49d4e4357a
 registry_image="ghcr.io/121882249/zzz-backend@$digest"
+migration=243_ollama_cloud_channel_monitor_provider.sql
+migration_checksum=6d5c11e66f256cda8bd9faa0ae57cf30f06f62beb9341490a54e81e93c81cf5c
 
 case "$target" in
   stage)
@@ -25,10 +27,39 @@ esac
 
 inspect() { docker inspect --format "$2" "$1"; }
 running_version() { docker exec "$1" /app/sub2api -version 2>&1; }
+db_sql() {
+  docker exec "$1" sh -ceu 'export PGPASSWORD=${POSTGRES_PASSWORD:-}
+    export PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=8000"
+    exec psql -X -v ON_ERROR_STOP=1 -At -F "|" -U "${POSTGRES_USER:-postgres}" \
+      -d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}" -c "$1"' sh "$2"
+}
 db_count() {
-  docker exec "$postgres" sh -ceu 'export PGPASSWORD=${POSTGRES_PASSWORD:-}
-    exec psql -X -v ON_ERROR_STOP=1 -At -U "${POSTGRES_USER:-postgres}" \
-      -d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}" -c "SELECT count(*) FROM public.schema_migrations"'
+  db_sql "$1" 'SELECT count(*) FROM public.schema_migrations'
+}
+db_migration_checksum() {
+  db_sql "$1" "SELECT checksum FROM public.schema_migrations WHERE filename = '$migration'"
+}
+db_old_history() {
+  db_sql "$1" "SELECT filename, checksum FROM public.schema_migrations WHERE filename <> '$migration' ORDER BY filename COLLATE \"C\""
+}
+verify_new_migration() {
+  local db="$1" constraints
+  [[ "$(db_count "$db")" == 310 && "$(db_migration_checksum "$db")" == "$migration_checksum" ]] || {
+    printf 'Expected one new verified migration in %s\n' "$db" >&2
+    return 1
+  }
+  constraints="$(db_sql "$db" "
+    SELECT count(*)
+    FROM pg_constraint
+    WHERE convalidated AND contype = 'c'
+      AND ((conrelid = 'public.channel_monitors'::regclass AND conname = 'channel_monitors_provider_check')
+        OR (conrelid = 'public.channel_monitor_request_templates'::regclass AND conname = 'channel_monitor_request_templates_provider_check'))
+      AND position('ollama_cloud' IN pg_get_constraintdef(oid)) > 0
+  ")"
+  [[ "$constraints" == 2 ]] || {
+    printf 'Expected two validated Ollama Cloud monitor constraints in %s\n' "$db" >&2
+    return 1
+  }
 }
 dependency_state() { docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$postgres" "$redis"; }
 healthy() { [[ "$(inspect "$1" '{{.State.Health.Status}}')" == healthy ]]; }
@@ -44,7 +75,7 @@ old_container="$(inspect "$container" '{{.Id}}')"
 old_image_id="$(inspect "$container" '{{.Image}}')"
 [[ "$(inspect "$container" '{{.Config.Image}}')" == "$old_image" ]]
 [[ "$(docker image inspect --format '{{.Id}}' "$old_image")" == "$old_image_id" ]]
-[[ "$(running_version "$container")" == *"Sub2API 0.2.26-tp.1 (commit: $old_revision,"* ]]
+[[ "$(running_version "$container")" == *"Sub2API 0.2.27-tp.1 (commit: $old_revision,"* ]]
 [[ "$(inspect "$container" '{{index .Config.Labels "com.docker.compose.project"}}')" == "$project" ]]
 [[ "$(inspect "$container" '{{index .Config.Labels "com.docker.compose.service"}}')" == "$service" ]]
 directory="$(inspect "$container" '{{index .Config.Labels "com.docker.compose.project.working_dir"}}')"
@@ -59,7 +90,7 @@ healthy "$container"
 docker pull "$registry_image"
 new_image_id="$(docker image inspect --format '{{.Id}}' "$registry_image")"
 candidate="$(docker run --rm --entrypoint /app/sub2api "$registry_image" -version 2>&1)"
-[[ "$candidate" == *"Sub2API 0.2.27-tp.1 (commit: $new_revision,"* ]]
+[[ "$candidate" == *"Sub2API 0.2.28-tp.1 (commit: $new_revision,"* ]]
 if existing="$(docker image inspect --format '{{.Id}}' "$new_image" 2>/dev/null)"; then
   [[ "$existing" == "$new_image_id" ]]
 else
@@ -69,15 +100,22 @@ fi
 if [[ "$target" == production ]]; then
   healthy pr7stage-app-1
   [[ "$(inspect pr7stage-app-1 '{{.Image}}')" == "$new_image_id" ]]
-  [[ "$(running_version pr7stage-app-1)" == *"Sub2API 0.2.27-tp.1 (commit: $new_revision,"* ]]
+  [[ "$(running_version pr7stage-app-1)" == *"Sub2API 0.2.28-tp.1 (commit: $new_revision,"* ]]
+  verify_new_migration pr7stage-postgres-1
 fi
 
-db_before="$(db_count)"
-[[ "$db_before" =~ ^[1-9][0-9]*$ ]]
+db_before="$(db_count "$postgres")"
+migration_before="$(db_migration_checksum "$postgres")"
+if [[ -z "$migration_before" ]]; then
+  [[ "$db_before" == 309 ]] || { echo "Unexpected migration baseline: $db_before" >&2; exit 1; }
+else
+  verify_new_migration "$postgres"
+fi
+old_history_before="$(db_old_history "$postgres")"
 deps_before="$(dependency_state)"
 backup_root="$(dirname "$directory")/sub2api-backups"
 mkdir -p "$backup_root"
-backup="$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-$target-0.2.27-tp.1-XXXXXX")"
+backup="$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-$target-0.2.28-tp.1-XXXXXX")"
 cp -p "$compose_file" "$backup/docker-compose.yml"
 backup_files=(docker-compose.yml versions.txt)
 if [[ -f "$directory/.env" ]]; then
@@ -140,11 +178,14 @@ PY
 wait_healthy
 [[ "$(inspect "$container" '{{.Image}}')" == "$new_image_id" ]]
 actual="$(running_version "$container")"
-[[ "$actual" == *"Sub2API 0.2.27-tp.1 (commit: $new_revision,"* ]]
+[[ "$actual" == *"Sub2API 0.2.28-tp.1 (commit: $new_revision,"* ]]
 health="$(curl --noproxy '*' --fail --silent --show-error --max-time 8 "http://127.0.0.1:$port/health")"
 python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"' <<< "$health"
 [[ "$(curl --noproxy '*' --silent --show-error --max-time 8 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/models")" == 401 ]]
-[[ "$(db_count)" == "$db_before" && "$(dependency_state)" == "$deps_before" ]]
+verify_new_migration "$postgres"
+[[ "$(db_old_history "$postgres")" == "$old_history_before" ]]
+[[ "$(dependency_state)" == "$deps_before" ]]
+printf 'Migration verified | filename=%s | schema_migrations=%s→310 | prior migration history unchanged\n' "$migration" "$db_before"
 
 python3 - "$port" <<'PY'
 import re
@@ -173,4 +214,4 @@ PY
 
 trap - EXIT TERM HUP
 printf '%s\n' "$actual"
-printf 'Deployment verified | target=%s | digest=%s | schema_migrations=%s | backup=%s\n' "$target" "$digest" "$db_before" "$backup"
+printf 'Deployment verified | target=%s | digest=%s | schema_migrations=%s | backup=%s\n' "$target" "$digest" 310 "$backup"
