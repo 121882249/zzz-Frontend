@@ -25,69 +25,73 @@ SQL
 
 run_db -v "uid=$uid" <<'SQL'
 SET TIME ZONE 'Asia/Shanghai';
-\echo USER_BALANCE
-SELECT id, status, balance, frozen_balance, total_recharged, updated_at
-FROM public.users WHERE id = :uid;
+\echo GATEWAY_BILLING_LOGS
+SELECT created_at,component,left(message,240) AS message,request_id,model
+FROM public.ops_system_logs
+WHERE created_at > now() - interval '7 days'
+AND (user_id=:uid OR message ~ ('inflight reservation rejected: user=' || :uid || ' '))
+AND (message ILIKE '%billing_eligibility_check_failed%' OR message ILIKE '%inflight_reservation_rejected%' OR message ILIKE '%inflight reservation rejected:%')
+ORDER BY created_at DESC LIMIT 30;
 
-\echo ERROR_COUNTS_LAST_SEVEN_DAYS
-SELECT status_code, error_phase, error_owner, upstream_status_code, left(error_message,150) AS message,
-       api_key_id, group_id, account_id, COALESCE(NULLIF(requested_model,''),NULLIF(model,'')) AS model,
-       COALESCE(inbound_endpoint,request_path) AS endpoint, COUNT(*) AS count,
-       MIN(created_at) AS first_seen, MAX(created_at) AS last_seen
-FROM public.ops_error_logs WHERE user_id = :uid AND created_at > now() - interval '7 days' AND status_code >= 400
-GROUP BY 1,2,3,4,5,6,7,8,9,10 ORDER BY max(created_at) DESC LIMIT 35;
-
-\echo ERROR_DETAILS
-SELECT e.created_at, e.id, e.request_id, e.api_key_id, k.name AS key_name,e.group_id,g.name AS group_name,
-       e.account_id,a.name AS account_name,e.status_code,e.upstream_status_code,e.error_phase,e.error_owner,
-       COALESCE(NULLIF(e.requested_model,''),NULLIF(e.model,'')) AS model,
-       COALESCE(e.inbound_endpoint,e.request_path) AS endpoint,
-       left(e.error_message,230) AS message,left(e.upstream_error_message,180) AS upstream_message,
-       (regexp_match(COALESCE(e.error_body,''), '"(?:code|type)"\s*:\s*"([A-Za-z0-9_]+)"'))[1] AS code,
-       jsonb_array_length(CASE WHEN jsonb_typeof(e.upstream_errors)='array' THEN e.upstream_errors ELSE '[]'::jsonb END) AS upstream_attempts
-FROM public.ops_error_logs e
-LEFT JOIN public.api_keys k ON e.api_key_id=k.id
-LEFT JOIN public.groups g ON e.group_id=g.id
-LEFT JOIN public.accounts a ON e.account_id=a.id
-WHERE e.user_id = :uid AND e.created_at > now() - interval '7 days' AND e.status_code >= 400
-ORDER BY (e.status_code=402 OR COALESCE(e.error_message,'') ~* '(balance|fund|credit|余额|欠费)') DESC, e.created_at DESC LIMIT 18;
-
-\echo SUCCESS_TIMELINE
-SELECT u.created_at,u.api_key_id,u.group_id,g.name AS group_name,u.account_id,u.model,u.inbound_endpoint,u.billing_mode,u.actual_cost
-FROM public.usage_logs u LEFT JOIN public.groups g ON g.id=u.group_id
-WHERE u.user_id = :uid ORDER BY u.created_at DESC LIMIT 14;
-
-\echo KEY_LIMITS
-SELECT k.id,k.name,k.key_type,k.status,k.group_id,g.name AS group_name,g.subscription_type,
-       k.quota,k.quota_used,k.rate_limit_5h,k.usage_5h,k.rate_limit_1d,k.usage_1d,k.rate_limit_7d,k.usage_7d,k.expires_at,k.last_used_at
-FROM public.api_keys k LEFT JOIN public.groups g ON k.group_id=g.id WHERE k.user_id=:uid AND k.deleted_at IS NULL
-ORDER BY k.last_used_at DESC NULLS LAST LIMIT 20;
-
-\echo SUBSCRIPTIONS
-SELECT s.group_id,g.name,s.status,s.expires_at,s.daily_usage_usd,s.weekly_usage_usd,s.monthly_usage_usd,
-       g.daily_limit_usd,g.weekly_limit_usd,g.monthly_limit_usd
-FROM public.user_subscriptions s LEFT JOIN public.groups g ON g.id=s.group_id
-WHERE s.user_id=:uid AND s.deleted_at IS NULL ORDER BY s.expires_at DESC LIMIT 10;
-
-\echo RECENT_BALANCE_EVENTS
-SELECT id,order_type,status,amount,bonus_amount,refund_amount,created_at,paid_at,completed_at
-FROM public.payment_orders WHERE user_id=:uid ORDER BY created_at DESC LIMIT 10;
-SELECT type,value,used_at FROM public.redeem_codes WHERE used_by=:uid ORDER BY used_at DESC NULLS LAST LIMIT 12;
+\echo RECENT_RECHARGE_AND_CALLS
+WITH latest_recharge AS (
+  SELECT max(completed_at) AS ts FROM public.payment_orders WHERE user_id=:uid AND order_type='balance' AND status='COMPLETED'
+), successes AS (
+  SELECT count(*) AS count, max(created_at) AS latest, sum(actual_cost) AS cost FROM public.usage_logs
+  WHERE user_id=:uid AND created_at > (SELECT ts FROM latest_recharge)
+), errors AS (
+  SELECT count(*) AS count, max(created_at) AS latest FROM public.ops_error_logs
+  WHERE user_id=:uid AND created_at > (SELECT ts FROM latest_recharge)
+  AND status_code=403 AND COALESCE(error_message,'') ILIKE '%insufficient balance%'
+)
+SELECT latest_recharge.ts AS credited_at, successes.count AS successes_since, successes.latest AS last_success,
+       successes.cost AS spend_since, errors.count AS balance_rejects_since, errors.latest AS last_balance_reject
+FROM latest_recharge, successes, errors;
 SQL
 
-printf '%s\n' RUNTIME_BALANCE_AND_CACHE
-redis_db="$(docker exec "$app" printenv REDIS_DB || true)"
-redis_db="${redis_db:-0}"
-[[ "$redis_db" =~ ^[0-9]+$ ]]
-docker exec "$redis" sh -ceu '
-  if [ -n "${REDIS_PASSWORD:-}" ]; then export REDISCLI_AUTH="$REDIS_PASSWORD"; fi
-  echo "Redis database: $1"
-  redis-cli -n "$1" --raw GET "billing:balance:$2"
-  redis-cli -n "$1" --raw TTL "billing:balance:$2"
-' sh "$redis_db" "$uid"
-docker exec "$app" sh -c '
-  printf "Billing reserve environment override: %s\n" "${BILLING_MINIMUM_BALANCE_RESERVE:-unset}"
-  for file in /app/data/config.yaml /app/config.yaml /etc/sub2api/config.yaml; do
-    if [ -r "$file" ]; then grep -E "^ *minimum_balance_reserve:" "$file" || true; fi
-  done
-'
+cutoff="$(run_db -qAt -v "uid=$uid" <<'SQL'
+SELECT to_char((max(created_at) - interval '4 minutes') AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')
+FROM public.ops_error_logs WHERE user_id=:uid AND created_at > now() - interval '7 days'
+  AND status_code=403 AND COALESCE(error_message,'') ILIKE '%insufficient balance%';
+SQL
+)"
+latest="$(run_db -qAt -v "uid=$uid" <<'SQL'
+SELECT to_char((max(created_at) + interval '4 minutes') AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')
+FROM public.ops_error_logs WHERE user_id=:uid AND created_at > now() - interval '7 days'
+  AND status_code=403 AND COALESCE(error_message,'') ILIKE '%insufficient balance%';
+SQL
+)"
+request_ids="$(run_db -qAt -v "uid=$uid" <<'SQL'
+SELECT string_agg(request_id, ',') FROM
+  (SELECT request_id FROM public.ops_error_logs
+   WHERE user_id=:uid AND created_at > now() - interval '7 days'
+     AND status_code=403 AND COALESCE(error_message,'') ILIKE '%insufficient balance%'
+   ORDER BY created_at DESC LIMIT 18) t;
+SQL
+)"
+if [ -n "$cutoff" ] && [ -n "$latest" ]; then
+  printf '%s\n' APPLICATION_LOGS_FOR_AFFECTED_REQUESTS
+  docker logs --since "$cutoff" --until "$latest" "$app" 2>&1 | python3 -c '
+import json, re, sys
+
+user_id, request_ids = sys.argv[1], set(sys.argv[2].split(","))
+reservation = re.compile(r"inflight reservation rejected: user=" + re.escape(user_id) + r" balance=[-0-9.]+ inflight=[-0-9.]+ estimate=[-0-9.]+")
+markers = ("openai.inflight_reservation_rejected", "openai.billing_eligibility_check_failed")
+hits = 0
+for line in sys.stdin:
+    matched = reservation.search(line)
+    if matched:
+        print(line[:24].rstrip(), matched[0])
+        hits += 1
+    if any(marker in line for marker in markers) and any(rid and rid in line for rid in request_ids):
+        for key in ("message", "msg"):
+            try:
+                data = json.loads(line[line.index("{"):])
+                print(json.dumps({field: data[field] for field in ("ts","time","request_id","component",key,"model","user_id") if field in data}, ensure_ascii=False))
+                break
+            except (ValueError, TypeError):
+                continue
+        hits += 1
+print("matching log lines:", hits)
+' "$uid" "$request_ids"
+fi
