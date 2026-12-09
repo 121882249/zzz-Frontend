@@ -38,15 +38,15 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tokenpro-deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 0600 ~/.ssh/tokenpro-deploy ~/.ssh/known_hosts
-      - name: Inspect gateway routing (read-only)
+      - name: Inspect balance eligibility (read-only)
         env:
           DEPLOY_HOST: ${{ secrets.TOKENPRO_DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.TOKENPRO_DEPLOY_USER }}
-          DIAGNOSTIC_REQUEST: ${{ secrets.TOKENPRO_ROUTING_DIAG_20261201 }}
+          DIAGNOSTIC_REQUEST: ${{ secrets.TOKENPRO_BALANCE_DIAG_20261209 }}
           TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
-          [[ "$TARGET" == inspect && "$DIAGNOSTIC_REQUEST" =~ ^[0-9]+:[a-f0-9]{64}$ ]]
+          [[ "$TARGET" == inspect && "$DIAGNOSTIC_REQUEST" =~ ^[[:alnum:]._%+-]+@[[:alnum:].-]+:[a-f0-9]{64}$ ]]
           subject="${DIAGNOSTIC_REQUEST%%:*}"
           export RESULT_PASSPHRASE="${DIAGNOSTIC_REQUEST#*:}"
           printf 'DIAG_ENCRYPTED='
