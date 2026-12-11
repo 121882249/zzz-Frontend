@@ -38,11 +38,11 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tokenpro-deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 0600 ~/.ssh/tokenpro-deploy ~/.ssh/known_hosts
-      - name: Inspect balance eligibility (read-only)
+      - name: Inspect image request state (read-only)
         env:
           DEPLOY_HOST: ${{ secrets.TOKENPRO_DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.TOKENPRO_DEPLOY_USER }}
-          DIAGNOSTIC_REQUEST: ${{ secrets.TOKENPRO_BALANCE_DIAG_20261209 }}
+          DIAGNOSTIC_REQUEST: ${{ secrets.TOKENPRO_IMAGE_DIAG_20261211 }}
           TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
