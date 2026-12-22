@@ -5,10 +5,10 @@ umask 077
 target="${1:?target required}"
 digest="${2:?image digest required}"
 [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-old_image=tokenpro-local/zzz-backend:0.2.30-tp.1
-old_revision=526d1d2efece731bc89f56f14a1dc781c3a1f387
-new_image=tokenpro-local/zzz-backend:0.2.31-tp.1
-new_revision=845b50d925b8795b8c2e8f562180dd5da57bbd68
+old_image=tokenpro-local/zzz-backend:0.2.31-tp.1
+old_revision=845b50d925b8795b8c2e8f562180dd5da57bbd68
+new_image=tokenpro-local/zzz-backend:0.2.32-tp.1
+new_revision=dcadadd4ef8c83a250325cec22bb69ba17a3c97b
 registry_image="ghcr.io/121882249/zzz-backend@$digest"
 migration=253_group_image_price_8k.sql
 migration_checksum=374502b6fb23349053fa71cb9ee73f51c6ea3f9d1544df1344cf5e374398579c
@@ -45,7 +45,7 @@ db_old_history() {
 verify_new_migration() {
   local db="$1" column
   [[ "$(db_count "$db")" == 311 && "$(db_migration_checksum "$db")" == "$migration_checksum" ]] || {
-    printf 'Expected one new verified migration in %s\n' "$db" >&2
+    printf 'Expected verified 8K image pricing migration in %s\n' "$db" >&2
     return 1
   }
   column="$(db_sql "$db" "
@@ -72,7 +72,7 @@ old_container="$(inspect "$container" '{{.Id}}')"
 old_image_id="$(inspect "$container" '{{.Image}}')"
 [[ "$(inspect "$container" '{{.Config.Image}}')" == "$old_image" ]]
 [[ "$(docker image inspect --format '{{.Id}}' "$old_image")" == "$old_image_id" ]]
-[[ "$(running_version "$container")" == *"Sub2API 0.2.30-tp.1 (commit: $old_revision,"* ]]
+[[ "$(running_version "$container")" == *"Sub2API 0.2.31-tp.1 (commit: $old_revision,"* ]]
 [[ "$(inspect "$container" '{{index .Config.Labels "com.docker.compose.project"}}')" == "$project" ]]
 [[ "$(inspect "$container" '{{index .Config.Labels "com.docker.compose.service"}}')" == "$service" ]]
 directory="$(inspect "$container" '{{index .Config.Labels "com.docker.compose.project.working_dir"}}')"
@@ -87,7 +87,7 @@ healthy "$container"
 docker pull "$registry_image"
 new_image_id="$(docker image inspect --format '{{.Id}}' "$registry_image")"
 candidate="$(docker run --rm --entrypoint /app/sub2api "$registry_image" -version 2>&1)"
-[[ "$candidate" == *"Sub2API 0.2.31-tp.1 (commit: $new_revision,"* ]]
+[[ "$candidate" == *"Sub2API 0.2.32-tp.1 (commit: $new_revision,"* ]]
 if existing="$(docker image inspect --format '{{.Id}}' "$new_image" 2>/dev/null)"; then
   [[ "$existing" == "$new_image_id" ]]
 else
@@ -97,21 +97,17 @@ fi
 if [[ "$target" == production ]]; then
   healthy pr7stage-app-1
   [[ "$(inspect pr7stage-app-1 '{{.Image}}')" == "$new_image_id" ]]
-  [[ "$(running_version pr7stage-app-1)" == *"Sub2API 0.2.31-tp.1 (commit: $new_revision,"* ]]
+  [[ "$(running_version pr7stage-app-1)" == *"Sub2API 0.2.32-tp.1 (commit: $new_revision,"* ]]
   verify_new_migration pr7stage-postgres-1
 fi
 
 db_before="$(db_count "$postgres")"
-if [[ -z "$(db_migration_checksum "$postgres")" ]]; then
-  [[ "$db_before" == 310 ]] || { echo "Unexpected migration baseline: $db_before" >&2; exit 1; }
-else
-  verify_new_migration "$postgres"
-fi
+verify_new_migration "$postgres"
 old_history_before="$(db_old_history "$postgres")"
 deps_before="$(dependency_state)"
 backup_root="$(dirname "$directory")/sub2api-backups"
 mkdir -p "$backup_root"
-backup="$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-$target-0.2.31-tp.1-XXXXXX")"
+backup="$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-$target-0.2.32-tp.1-XXXXXX")"
 cp -p "$compose_file" "$backup/docker-compose.yml"
 backup_files=(docker-compose.yml versions.txt)
 if [[ -f "$directory/.env" ]]; then
@@ -174,7 +170,7 @@ PY
 wait_healthy
 [[ "$(inspect "$container" '{{.Image}}')" == "$new_image_id" ]]
 actual="$(running_version "$container")"
-[[ "$actual" == *"Sub2API 0.2.31-tp.1 (commit: $new_revision,"* ]]
+[[ "$actual" == *"Sub2API 0.2.32-tp.1 (commit: $new_revision,"* ]]
 health="$(curl --noproxy '*' --fail --silent --show-error --max-time 8 "http://127.0.0.1:$port/health")"
 python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"' <<< "$health"
 [[ "$(curl --noproxy '*' --silent --show-error --max-time 8 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/models")" == 401 ]]
@@ -182,7 +178,7 @@ python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"' <<< 
 verify_new_migration "$postgres"
 [[ "$(db_old_history "$postgres")" == "$old_history_before" ]]
 [[ "$(dependency_state)" == "$deps_before" ]]
-printf 'Migration verified | filename=%s | schema_migrations=%s→311 | prior migration history unchanged\n' "$migration" "$db_before"
+printf 'Migration verified | filename=%s | schema_migrations=%s (unchanged) | prior migration history unchanged\n' "$migration" "$db_before"
 
 python3 - "$port" <<'PY'
 import re
