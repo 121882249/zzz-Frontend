@@ -1,0 +1,45 @@
+name: TokenPro Response Retention
+on:
+  workflow_dispatch:
+    inputs:
+      hour:
+        description: UTC hour to inspect (YYYY-MM-DDTHH)
+        required: true
+      request_fingerprints:
+        description: Comma-separated request fingerprints
+        required: true
+      item_fingerprint:
+        description: Response item fingerprint
+        required: true
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Configure existing TokenPro deployment credentials
+        env:
+          DEPLOY_KEY: ${{ secrets.TOKENPRO_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.TOKENPRO_KNOWN_HOSTS }}
+        run: |
+          install -d -m 0700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tokenpro-deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 0600 ~/.ssh/tokenpro-deploy ~/.ssh/known_hosts
+
+      - name: Inspect response retention read-only
+        env:
+          DEPLOY_HOST: ${{ secrets.TOKENPRO_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.TOKENPRO_DEPLOY_USER }}
+          HOUR: ${{ inputs.hour }}
+          REQUEST_FINGERPRINTS: ${{ inputs.request_fingerprints }}
+          ITEM_FINGERPRINT: ${{ inputs.item_fingerprint }}
+        run: |
+          set -euo pipefail
+          [[ "$HOUR" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}$ ]]
+          [[ "$REQUEST_FINGERPRINTS" =~ ^[0-9a-f]{32}(,[0-9a-f]{32}){0,5}$ ]]
+          [[ "$ITEM_FINGERPRINT" =~ ^[0-9a-f]{32}$ ]]
+          ssh -o BatchMode=yes -o ConnectTimeout=15 -i ~/.ssh/tokenpro-deploy "$DEPLOY_USER@$DEPLOY_HOST" \
+            "sudo -n bash -s -- '$HOUR' '$REQUEST_FINGERPRINTS' '$ITEM_FINGERPRINT'" < scripts/inspect-response-retention.sh
