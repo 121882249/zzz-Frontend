@@ -14,7 +14,7 @@ SELECT 'usage_matches=' || count(*) || ' upstream_request_id_present=' ||
        count(*) FILTER (WHERE nullif(upstream_request_id, '') IS NOT NULL)
 FROM usage_logs
 WHERE created_at >= :'start'::timestamptz AND created_at < :'stop'::timestamptz
-  AND (md5(request_id) = ANY(string_to_array(:'fingerprints', ',')) OR
+  AND (md5(regexp_replace(request_id, '^(client|local):', '')) = ANY(string_to_array(:'fingerprints', ',')) OR
        md5(upstream_request_id) = ANY(string_to_array(:'fingerprints', ',')));
 SELECT 'ops_error_matches=' || count(*) || ' with_upstream_details=' ||
        count(*) FILTER (WHERE upstream_errors IS NOT NULL OR nullif(upstream_error_detail, '') IS NOT NULL)
@@ -29,7 +29,8 @@ WHERE created_at >= :'start'::timestamptz AND created_at < :'stop'::timestamptz
   AND (md5(request_id) = ANY(string_to_array(:'fingerprints', ',')) OR
        md5(client_request_id) = ANY(string_to_array(:'fingerprints', ',')));
 SQL
-docker logs --since "$begin" --until "$end" sub2api 2>&1 | python3 -c '
+summarize() {
+  python3 -c '
 import hashlib
 import re
 import sys
@@ -47,5 +48,18 @@ for line in sys.stdin:
     ids = re.findall(r"\brs_[a-zA-Z0-9_-]+\b", line)
     if any(hashlib.md5(value.encode()).hexdigest() == item for value in ids):
         item_matches += 1
-print(f"container_log_lines={lines} request_matches={matches} response_body_markers={bodies} item_id_matches={item_matches}")
-' "$fingerprints" "$item"
+print(f"{sys.argv[3]}_log_lines={lines} request_matches={matches} response_body_markers={bodies} item_id_matches={item_matches}")
+' "$fingerprints" "$item" "$1"
+}
+docker logs --since "$begin" --until "$end" sub2api 2>&1 | summarize container
+next_hour="$(date -u -d "$begin + 8 hours" +%Y-%m-%dT%H)"
+docker exec sub2api sh -ceu '
+  file=${LOG_OUTPUT_FILE_PATH:-${DATA_DIR:-/app/data}/logs/sub2api.log}
+  for log in "$file" "${file%.log}"-*.log "${file%.log}"-*.log.gz; do
+    [ -f "$log" ] || continue
+    case "$log" in
+      *.gz) gzip -dc "$log" ;;
+      *) cat "$log" ;;
+    esac
+  done
+' sh | awk -v utc="$hour" -v local_hour="$next_hour" 'index(substr($0,1,100),utc) || index(substr($0,1,100),local_hour)' | summarize app_file
