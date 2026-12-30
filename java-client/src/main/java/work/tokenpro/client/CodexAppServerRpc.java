@@ -20,7 +20,11 @@ final class CodexAppServerRpc implements AutoCloseable {
     private int sequence;
 
     CodexAppServerRpc(Path home) throws Exception {
-        Path executable = Platform.codexExecutable().orElseThrow(() -> new IOException("找不到 Codex，无法运行隔离探针"));
+        this(home, Platform.codexExecutable());
+    }
+
+    CodexAppServerRpc(Path home, java.util.Optional<Path> binary) throws Exception {
+        Path executable = binary.orElseThrow(() -> new IOException("找不到 Codex，无法运行隔离探针"));
         ProcessBuilder builder = new ProcessBuilder(executable.toString(), "app-server")
             .redirectError(ProcessBuilder.Redirect.DISCARD);
         builder.environment().put("CODEX_HOME", home.toAbsolutePath().toString());

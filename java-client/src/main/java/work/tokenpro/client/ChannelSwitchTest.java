@@ -101,17 +101,64 @@ final class ChannelSwitchTest {
         try { OfficialConnectionCheck.proxy(Map.of("HTTPS_PROXY", "invalid")); throw new AssertionError("bad proxy accepted"); }
         catch (java.io.IOException expected) {}
         require(ClientReconnect.managedCliMatches("codex", "/bin/codex", List.of("-c", "tokenpro_profile=/scope/catalog.json"), "/scope/catalog.json"), "official CLI profile remains identifiable");
+        Path rollout = config.getParent().resolve("sessions/2026/12/30/rollout-fixture.jsonl");
+        Files.createDirectories(rollout.getParent());
+        String transcript = """
+            {"type":"session_meta","payload":{"model_provider":"openai","source":"vscode","thread_source":"user"}}
+            {"type":"turn_context","payload":{"model":"tp-g16-fixture"}}
+            {"type":"response_item","payload":{"type":"message","id":"msg_fixture","role":"user","content":[{"type":"input_text","text":"Visible request"}]}}
+            {"type":"response_item","payload":{"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"opaque-fixture"}}
+            {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Visible reply"}]}}
+            {"type":"turn_context","payload":{"model":"gpt-5.5"}}
+            """;
+        Files.writeString(rollout, transcript);
+        Path managedRollout = rollout.resolveSibling("rollout-tokenpro-fixture.jsonl");
+        String managedId = "a73b95ff-8cff-4d81-9e1d-da568676b824";
+        var indexChanges = new ArrayList<String>();
+        CodexOfficialContext.ProviderIndex index = (home, provider, ids) -> {
+            require(ids.equals(List.of(managedId)), "only the converted provider is reindexed");
+            indexChanges.add(provider);
+        };
+        String managedTranscript = transcript.replace("\"payload\":{\"model_provider", "\"payload\":{\"id\":\"" + managedId + "\",\"model_provider").replace("\"model_provider\":\"openai\"", "\"model_provider\":\"tokenpro\"");
+        Files.writeString(managedRollout, managedTranscript);
+        try {
+            CodexChannelSwitch.run(store, config, CodexChannel.official(), List.of(), () -> {},
+                () -> {
+                    CodexChannelState.restoreOfficialAuth(store, config);
+                    Files.deleteIfExists(config);
+                }, () -> { throw new IOException("injected startup failure"); }, index);
+            throw new AssertionError("startup failure was hidden");
+        } catch (IOException expected) {
+            require(Files.readString(rollout).equals(transcript) && Files.readString(managedRollout).equals(managedTranscript),
+                "failed official switch rolls back the checkpoint and provider metadata");
+            require(indexChanges.equals(List.of("openai", "tokenpro")), "failed switch restores the provider index");
+            indexChanges.clear();
+        }
         steps.clear();
         CodexChannelSwitch.run(store, config, CodexChannel.official(), List.of(), () -> steps.add("stop"), () -> {
             steps.add("write");
             CodexChannelState.restoreOfficialAuth(store, config);
             Files.deleteIfExists(config);
             CodexChannelState.markOfficialCacheStale(config);
-        }, () -> steps.add("start"));
+        }, () -> steps.add("start"), index);
         require(steps.equals(List.of("stop", "write", "start")), "official switch accepts Codex regenerating config.toml after launch");
         require(!Files.exists(config) && CodexChannelState.detect(config).channel().equals("official"),
             "official mode is valid with restored auth and no config.toml");
-        return 23;
+        String migrated = Files.readString(rollout);
+        require(migrated.startsWith(transcript), "the original transcript stays byte-for-byte intact");
+        String managed = Files.readString(managedRollout);
+        int firstLineEnd = managed.indexOf('\n');
+        require(managed.substring(0, firstLineEnd).contains("\"model_provider\":\"openai\"")
+            && managed.substring(firstLineEnd).startsWith(managedTranscript.substring(managedTranscript.indexOf('\n'))),
+            "TokenPro provider metadata migrates to OpenAI while preserving all original messages");
+        String checkpoint = migrated.substring(transcript.length());
+        require(checkpoint.contains("Visible request") && checkpoint.contains("Visible reply")
+            && !checkpoint.contains("rs_fixture") && !checkpoint.contains("opaque-fixture") && !checkpoint.contains("msg_fixture"),
+            "official switch uses the visible messages as fresh context");
+        new CodexOfficialContext().prepare(config.getParent());
+        require(Files.readString(rollout).equals(migrated), "repeating official preparation is idempotent");
+        require(indexChanges.equals(List.of("openai")), "official switch updates the existing provider index");
+        return 30;
     }
     private static void writeTokenPro(Path config, String model) throws Exception {
         Files.writeString(config, "# >>> tokenpro-codex\nmodel=\"" + model + "\"\nmodel_provider=\"tokenpro\"\n"

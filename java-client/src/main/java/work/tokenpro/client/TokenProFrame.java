@@ -671,7 +671,7 @@ final class TokenProFrame extends JFrame {
             boolean running = !ClientReconnect.desktopProcesses("Codex").isEmpty()
                 || !ClientReconnect.cliProcesses(store, "codex").isEmpty();
             if (running && !TokenProDialogs.confirm(this, "切换官方配置",
-                "客户端和命令行共用配置。将切回官方并重启正在运行的 Codex，当前请求会终止，请先保存。",
+                "客户端和命令行共用配置。切回官方会重启 Codex，并用可见消息恢复 TokenPro 对话的上下文。当前请求会终止，请先保存。",
                 "切换并重启")) return;
             // Official mode clears the TokenPro selection and its generated config.
             restartOfficialCodex();

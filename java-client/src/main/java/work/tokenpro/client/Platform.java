@@ -48,6 +48,19 @@ final class Platform {
         return codexExecutable(OS_KIND, System.getProperty("user.home"), System.getenv());
     }
 
+    static Optional<Path> codexContextExecutable() {
+        if (OS_KIND == OS.MAC) {
+            String home = System.getProperty("user.home");
+            Optional<Path> bundled = desktopApplicationPath(OS_KIND, home, System.getenv(), "Codex")
+                .flatMap(path -> Stream.of(
+                        path.resolve("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+                        path.resolve("Contents/Resources/codex"))
+                    .filter(candidate -> cliCandidateUsable(OS_KIND, "Codex", candidate)).findFirst());
+            if (bundled.isPresent()) return bundled;
+        }
+        return codexExecutable();
+    }
+
     static Optional<Path> codexExecutable(OS os, String home, Map<String, String> environment) {
         List<Path> candidates = new ArrayList<>(commandCandidates(os, home, environment, "codex"));
         if (os == OS.WINDOWS) {
