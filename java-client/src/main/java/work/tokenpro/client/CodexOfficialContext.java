@@ -61,21 +61,39 @@ final class CodexOfficialContext {
         Deque<Integer> lengths = new ArrayDeque<>();
         int size = 0;
         boolean needsHandoff = false;
+        boolean paginated;
+        long lastOrdinal = -1;
+        long lastWindow = 0;
+        int obsoleteTailBytes = 0;
         Map<String,Object> session;
         try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             String first = reader.readLine();
             if (first == null) return;
             session = Json.object(Json.parse(first));
             if (!ordinarySession(session)) return;
+            Map<String,Object> meta = Json.object(session.get("payload"));
+            paginated = "paginated".equals(meta.get("history_mode"));
+            if (session.get("ordinal") instanceof Number ordinal) lastOrdinal = ordinal.longValue();
             for (String line; (line = reader.readLine()) != null;) {
                 if (line.isBlank()) continue;
                 Map<String,Object> entry = Json.object(Json.parse(line));
                 Map<String,Object> payload = Json.object(entry.get("payload"));
+                if (obsoleteTailBytes != 0)
+                    throw new IOException("旧版 TokenPro 续接记录后已有新数据，已停止自动修改");
+                if (entry.get("ordinal") instanceof Number ordinal) lastOrdinal = ordinal.longValue();
+                if ("compacted".equals(entry.get("type")) && payload.get("window_number") instanceof Number window)
+                    lastWindow = window.longValue();
                 if ("turn_context".equals(entry.get("type"))
                         && ROUTED_MODEL.matcher(Objects.toString(payload.get("model"), "")).matches()) {
                     needsHandoff = true;
                 } else if ("compacted".equals(entry.get("type")) && CHECKPOINT.equals(payload.get("message"))) {
-                    needsHandoff = false;
+                    if (paginated && !entry.containsKey("ordinal")) {
+                        // v1.3.73 wrote this last record with a leading and trailing LF.
+                        obsoleteTailBytes = line.getBytes(StandardCharsets.UTF_8).length + 2;
+                        needsHandoff = true;
+                    } else {
+                        needsHandoff = false;
+                    }
                 } else if ("response_item".equals(entry.get("type")) && "message".equals(payload.get("type"))) {
                     String role = Objects.toString(payload.get("role"), "");
                     if (!"user".equals(role) && !"assistant".equals(role)) continue;
@@ -98,14 +116,21 @@ final class CodexOfficialContext {
             return;
         }
         if (!needsHandoff || messages.isEmpty()) return;
-        byte[] checkpoint = ("\n" + Json.stringify(Map.of("timestamp", Instant.now().toString(),
-            "type", "compacted", "payload", Map.of("message", CHECKPOINT, "replacement_history", List.copyOf(messages))))
-            + "\n").getBytes(StandardCharsets.UTF_8);
-        replace(file, before, session, checkpoint);
+        Map<String,Object> payload = new LinkedHashMap<>(Map.of(
+            "message", CHECKPOINT, "replacement_history", List.copyOf(messages)));
+        Map<String,Object> record = new LinkedHashMap<>(Map.of(
+            "timestamp", Instant.now().toString(), "type", "compacted", "payload", payload));
+        if (paginated) {
+            if (lastOrdinal < 0) return;
+            record.put("ordinal", Math.incrementExact(lastOrdinal));
+            payload.put("window_number", Math.incrementExact(lastWindow));
+        }
+        byte[] checkpoint = ("\n" + Json.stringify(record) + "\n").getBytes(StandardCharsets.UTF_8);
+        replace(file, before, session, checkpoint, obsoleteTailBytes);
     }
 
     private void replace(Path file, BasicFileAttributes before, Map<String,Object> session,
-                         byte[] checkpoint) throws IOException {
+                         byte[] checkpoint, int obsoleteTailBytes) throws IOException {
         Path backup = Files.createTempFile(file.getParent(), ".tokenpro-context-backup-", ".tmp");
         Path replacement = null;
         boolean installed = false;
@@ -127,6 +152,11 @@ final class CodexOfficialContext {
                     for (int next; (next = input.read()) != -1 && next != '\n';) {}
                     output.write((Json.stringify(session) + "\n").getBytes(StandardCharsets.UTF_8));
                     input.transferTo(output);
+                }
+            }
+            if (obsoleteTailBytes > 0) {
+                try (var channel = java.nio.channels.FileChannel.open(replacement, StandardOpenOption.WRITE)) {
+                    channel.truncate(channel.size() - obsoleteTailBytes);
                 }
             }
             Files.write(replacement, checkpoint, StandardOpenOption.APPEND);

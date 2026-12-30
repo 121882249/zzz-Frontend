@@ -158,7 +158,20 @@ final class ChannelSwitchTest {
         new CodexOfficialContext().prepare(config.getParent());
         require(Files.readString(rollout).equals(migrated), "repeating official preparation is idempotent");
         require(indexChanges.equals(List.of("openai")), "official switch updates the existing provider index");
-        return 30;
+        Path paginated = rollout.resolveSibling("rollout-paginated-fixture.jsonl");
+        String paginatedTranscript = transcript.replaceFirst("\"model_provider\"", "\"history_mode\":\"paginated\",\"model_provider\"")
+            .replaceFirst("\"type\":\"turn_context\"", "\"ordinal\":42,\"type\":\"turn_context\"");
+        Files.writeString(paginated, paginatedTranscript + checkpoint);
+        var paginatedContext = new CodexOfficialContext();
+        paginatedContext.prepare(config.getParent());
+        paginatedContext.commit();
+        String paginatedHistory = Files.readString(paginated);
+        require(paginatedHistory.startsWith(paginatedTranscript), "repair preserves the original paginated prefix");
+        Map<String,Object> paginatedCheckpoint = Json.object(Json.parse(paginatedHistory.substring(paginatedTranscript.length()).strip()));
+        require(((Number) paginatedCheckpoint.get("ordinal")).longValue() == 43
+            && ((Number) Json.object(paginatedCheckpoint.get("payload")).get("window_number")).longValue() == 1,
+            "paginated checkpoint repairs a previous TokenPro checkpoint and allocates ordinal and window");
+        return 32;
     }
     private static void writeTokenPro(Path config, String model) throws Exception {
         Files.writeString(config, "# >>> tokenpro-codex\nmodel=\"" + model + "\"\nmodel_provider=\"tokenpro\"\n"
