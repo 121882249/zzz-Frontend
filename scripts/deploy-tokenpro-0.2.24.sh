@@ -11,7 +11,7 @@ new_image=tokenpro-local/zzz-backend:0.2.34-tp.1
 new_revision=9a0c434cacbfdc2858d20f8d8bad1eacebc2da93
 registry_image="ghcr.io/121882249/zzz-backend@$digest"
 migration=255_recreate_ops_alert_silences.sql
-migration_checksum=e19bd2e9ad3c46f965767cd5b34bfbbe01c46994da5213dcffd018b93ef5ed29
+migration_checksum=e92f244ced97af590d110f01e118431499dec6e1e0fc8334991b21fb64b2d6c7
 
 case "$target" in
   stage)
