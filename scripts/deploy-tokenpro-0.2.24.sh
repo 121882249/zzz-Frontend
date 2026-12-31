@@ -5,13 +5,13 @@ umask 077
 target="${1:?target required}"
 digest="${2:?image digest required}"
 [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-old_image=tokenpro-local/zzz-backend:0.2.32-tp.1
-old_revision=dcadadd4ef8c83a250325cec22bb69ba17a3c97b
-new_image=tokenpro-local/zzz-backend:0.2.33-tp.1
-new_revision=4a0e5e69eabb188225e2b3e7f819bfa6b4686ae7
+old_image=tokenpro-local/zzz-backend:0.2.33-tp.1
+old_revision=4a0e5e69eabb188225e2b3e7f819bfa6b4686ae7
+new_image=tokenpro-local/zzz-backend:0.2.34-tp.1
+new_revision=9a0c434cacbfdc2858d20f8d8bad1eacebc2da93
 registry_image="ghcr.io/121882249/zzz-backend@$digest"
-migration=254_allow_8k_image_usage.sql
-migration_checksum=aa4288638694b879398387c617dda47ef85def759a94a867ef1f720a23c2d479
+migration=255_recreate_ops_alert_silences.sql
+migration_checksum=e19bd2e9ad3c46f965767cd5b34bfbbe01c46994da5213dcffd018b93ef5ed29
 
 case "$target" in
   stage)
@@ -43,21 +43,22 @@ db_old_history() {
   db_sql "$1" "SELECT filename, checksum FROM public.schema_migrations WHERE filename <> '$migration' ORDER BY filename COLLATE \"C\""
 }
 verify_new_migration() {
-  local db="$1" constraint
-  [[ "$(db_count "$db")" == 312 && "$(db_migration_checksum "$db")" == "$migration_checksum" ]] || {
-    printf 'Expected the verified 8K image usage migration in %s\n' "$db" >&2
+  local db="$1" schema_objects
+  [[ "$(db_count "$db")" == 313 && "$(db_migration_checksum "$db")" == "$migration_checksum" ]] || {
+    printf 'Expected the verified alert silence migration in %s\n' "$db" >&2
     return 1
   }
-  constraint="$(db_sql "$db" "
-    SELECT count(*) FROM pg_constraint
-    WHERE conrelid = 'public.usage_logs'::regclass
-      AND conname = 'usage_logs_image_billing_size_check'
-      AND contype = 'c'
-      AND position('8K' IN pg_get_constraintdef(oid)) > 0
-      AND position('video_count' IN pg_get_constraintdef(oid)) > 0
+  schema_objects="$(db_sql "$db" "
+    SELECT (to_regclass('public.ops_alert_silences') IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM pg_index
+          WHERE indexrelid = to_regclass('public.idx_ops_alert_silences_lookup')
+            AND indrelid = to_regclass('public.ops_alert_silences')
+            AND indisvalid
+        ))::int
   ")"
-  [[ "$constraint" == 1 ]] || {
-    printf 'Expected an 8K-compatible usage constraint in %s\n' "$db" >&2
+  [[ "$schema_objects" == 1 ]] || {
+    printf 'Expected alert silence table and lookup index in %s\n' "$db" >&2
     return 1
   }
 }
@@ -75,7 +76,7 @@ old_container="$(inspect "$container" '{{.Id}}')"
 old_image_id="$(inspect "$container" '{{.Image}}')"
 [[ "$(inspect "$container" '{{.Config.Image}}')" == "$old_image" ]]
 [[ "$(docker image inspect --format '{{.Id}}' "$old_image")" == "$old_image_id" ]]
-[[ "$(running_version "$container")" == *"Sub2API 0.2.32-tp.1 (commit: $old_revision,"* ]]
+[[ "$(running_version "$container")" == *"Sub2API 0.2.33-tp.1 (commit: $old_revision,"* ]]
 [[ "$(inspect "$container" '{{index .Config.Labels "com.docker.compose.project"}}')" == "$project" ]]
 [[ "$(inspect "$container" '{{index .Config.Labels "com.docker.compose.service"}}')" == "$service" ]]
 directory="$(inspect "$container" '{{index .Config.Labels "com.docker.compose.project.working_dir"}}')"
@@ -90,7 +91,7 @@ healthy "$container"
 docker pull "$registry_image"
 new_image_id="$(docker image inspect --format '{{.Id}}' "$registry_image")"
 candidate="$(docker run --rm --entrypoint /app/sub2api "$registry_image" -version 2>&1)"
-[[ "$candidate" == *"Sub2API 0.2.33-tp.1 (commit: $new_revision,"* ]]
+[[ "$candidate" == *"Sub2API 0.2.34-tp.1 (commit: $new_revision,"* ]]
 if existing="$(docker image inspect --format '{{.Id}}' "$new_image" 2>/dev/null)"; then
   [[ "$existing" == "$new_image_id" ]]
 else
@@ -100,13 +101,13 @@ fi
 if [[ "$target" == production ]]; then
   healthy pr7stage-app-1
   [[ "$(inspect pr7stage-app-1 '{{.Image}}')" == "$new_image_id" ]]
-  [[ "$(running_version pr7stage-app-1)" == *"Sub2API 0.2.33-tp.1 (commit: $new_revision,"* ]]
+  [[ "$(running_version pr7stage-app-1)" == *"Sub2API 0.2.34-tp.1 (commit: $new_revision,"* ]]
   verify_new_migration pr7stage-postgres-1
 fi
 
 db_before="$(db_count "$postgres")"
 if [[ -z "$(db_migration_checksum "$postgres")" ]]; then
-  [[ "$db_before" == 311 ]] || { echo "Unexpected migration baseline: $db_before" >&2; exit 1; }
+  [[ "$db_before" == 312 ]] || { echo "Unexpected migration baseline: $db_before" >&2; exit 1; }
 else
   verify_new_migration "$postgres"
 fi
@@ -114,7 +115,7 @@ old_history_before="$(db_old_history "$postgres")"
 deps_before="$(dependency_state)"
 backup_root="$(dirname "$directory")/sub2api-backups"
 mkdir -p "$backup_root"
-backup="$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-$target-0.2.33-tp.1-XXXXXX")"
+backup="$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-$target-0.2.34-tp.1-XXXXXX")"
 cp -p "$compose_file" "$backup/docker-compose.yml"
 backup_files=(docker-compose.yml versions.txt)
 if [[ -f "$directory/.env" ]]; then
@@ -177,7 +178,7 @@ PY
 wait_healthy
 [[ "$(inspect "$container" '{{.Image}}')" == "$new_image_id" ]]
 actual="$(running_version "$container")"
-[[ "$actual" == *"Sub2API 0.2.33-tp.1 (commit: $new_revision,"* ]]
+[[ "$actual" == *"Sub2API 0.2.34-tp.1 (commit: $new_revision,"* ]]
 health="$(curl --noproxy '*' --fail --silent --show-error --max-time 8 "http://127.0.0.1:$port/health")"
 python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"' <<< "$health"
 [[ "$(curl --noproxy '*' --silent --show-error --max-time 8 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/models")" == 401 ]]
@@ -185,7 +186,7 @@ python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"' <<< 
 verify_new_migration "$postgres"
 [[ "$(db_old_history "$postgres")" == "$old_history_before" ]]
 [[ "$(dependency_state)" == "$deps_before" ]]
-printf 'Migration verified | filename=%s | schema_migrations=%s→312 | prior migration history unchanged\n' "$migration" "$db_before"
+printf 'Migration verified | filename=%s | schema_migrations=%s→313 | prior migration history unchanged\n' "$migration" "$db_before"
 
 python3 - "$port" <<'PY'
 import re
@@ -214,4 +215,4 @@ PY
 
 trap - EXIT TERM HUP
 printf '%s\n' "$actual"
-printf 'Deployment verified | target=%s | digest=%s | schema_migrations=%s | backup=%s\n' "$target" "$digest" 312 "$backup"
+printf 'Deployment verified | target=%s | digest=%s | schema_migrations=%s | backup=%s\n' "$target" "$digest" 313 "$backup"
